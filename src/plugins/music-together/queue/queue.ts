@@ -286,9 +286,9 @@ export class Queue {
     );
     if (!response) return false;
 
-    const items = response.queueDatas
+    const items: QueueItem[] = response.queueDatas
       .map((it) => it?.content)
-      .filter(Boolean) as QueueItem[];
+      .filter(Boolean);
     if (!items.length) return false;
 
     // get_queue may drop unavailable videos or return another version of a
@@ -463,8 +463,8 @@ export class Queue {
     }
 
     if (this.originalDispatch)
-      this.queue.queue.store.store.dispatch = this
-        .originalDispatch as Store['dispatch'];
+      this.queue.queue.store.store.dispatch =
+        this.originalDispatch as Store['dispatch'];
   }
 
   injection() {
