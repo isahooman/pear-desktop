@@ -1,6 +1,7 @@
 import prompt from 'custom-electron-prompt';
 
 import { t } from '@/i18n';
+import { createAddToToastAction } from '@/plugins/utils/renderer';
 import promptOptions from '@/providers/prompt-options';
 import { createPlugin } from '@/utils';
 import { waitForElement } from '@/utils/wait-for-element';
@@ -435,8 +436,10 @@ export default createPlugin<
 
       this.connection.onConnections((connection) => {
         if (!connection) {
-          this.api?.toastService?.show(
-            t('plugins.music-together.toast.disconnected'),
+          this.api?.handleAddToToastAction?.(
+            createAddToToastAction(
+              t('plugins.music-together.toast.disconnected'),
+            ),
           );
           this.onStop();
           return;
@@ -452,10 +455,12 @@ export default createPlugin<
           // now noticed it was lost
           if (guestPeers().includes(connection.peer)) return;
 
-          this.api?.toastService?.show(
-            t('plugins.music-together.toast.user-disconnected', {
-              name: this.profiles[connection.peer]?.name,
-            }),
+          this.api?.handleAddToToastAction?.(
+            createAddToToastAction(
+              t('plugins.music-together.toast.user-disconnected', {
+                name: this.profiles[connection.peer]?.name,
+              }),
+            ),
           );
           this.putProfile(connection.peer, undefined);
         }
@@ -578,10 +583,12 @@ export default createPlugin<
               break;
             }
 
-            this.api?.toastService?.show(
-              t('plugins.music-together.toast.user-connected', {
-                name: event.payload.profile.name,
-              }),
+            this.api?.handleAddToToastAction?.(
+              createAddToToastAction(
+                t('plugins.music-together.toast.user-connected', {
+                  name: event.payload.profile.name,
+                }),
+              ),
             );
             this.putProfile(conn.peer, event.payload.profile);
             break;
@@ -704,22 +711,26 @@ export default createPlugin<
       if (!connection) return abandon();
       this.connection.onConnections((connection) => {
         if (!connection?.open) {
-          this.api?.toastService?.show(
-            t('plugins.music-together.toast.disconnected'),
+          this.api?.handleAddToToastAction?.(
+            createAddToToastAction(
+              t('plugins.music-together.toast.disconnected'),
+            ),
           );
           this.onStop();
         }
       });
       this.connection.onRejoin((state) => {
         if (state === 'rejoining') {
-          this.api?.toastService?.show(
-            t('plugins.music-together.toast.reconnecting'),
+          this.api?.handleAddToToastAction?.(
+            createAddToToastAction(
+              t('plugins.music-together.toast.reconnecting'),
+            ),
           );
           return;
         }
 
-        this.api?.toastService?.show(
-          t('plugins.music-together.toast.reconnected'),
+        this.api?.handleAddToToastAction?.(
+          createAddToToastAction(t('plugins.music-together.toast.reconnected')),
         );
         // whatever the host was doing, we missed it
         transition = undefined;
@@ -1108,10 +1119,12 @@ export default createPlugin<
               `plugins.music-together.menu.permission.${this.permission}`,
             );
 
-            this.api?.toastService?.show(
-              t('plugins.music-together.toast.permission-changed', {
-                permission: permissionLabel,
-              }),
+            this.api?.handleAddToToastAction?.(
+              createAddToToastAction(
+                t('plugins.music-together.toast.permission-changed', {
+                  permission: permissionLabel,
+                }),
+              ),
             );
             break;
           }
@@ -1413,8 +1426,8 @@ export default createPlugin<
         onItemClick: (id) => {
           if (id === 'music-together-close') {
             this.onStop();
-            this.api?.toastService?.show(
-              t('plugins.music-together.toast.closed'),
+            this.api?.handleAddToToastAction?.(
+              createAddToToastAction(t('plugins.music-together.toast.closed')),
             );
             hostPopup.dismiss();
           }
@@ -1423,14 +1436,18 @@ export default createPlugin<
             navigator.clipboard
               .writeText(this.connection?.id ?? '')
               .then(() => {
-                this.api?.toastService?.show(
-                  t('plugins.music-together.toast.id-copied'),
+                this.api?.handleAddToToastAction?.(
+                  createAddToToastAction(
+                    t('plugins.music-together.toast.id-copied'),
+                  ),
                 );
                 hostPopup.dismiss();
               })
               .catch(() => {
-                this.api?.toastService?.show(
-                  t('plugins.music-together.toast.id-copy-failed'),
+                this.api?.handleAddToToastAction?.(
+                  createAddToToastAction(
+                    t('plugins.music-together.toast.id-copy-failed'),
+                  ),
                 );
                 hostPopup.dismiss();
               });
@@ -1452,10 +1469,12 @@ export default createPlugin<
             const permissionLabel = t(
               `plugins.music-together.menu.permission.${this.permission}`,
             );
-            this.api?.toastService?.show(
-              t('plugins.music-together.toast.permission-changed', {
-                permission: permissionLabel,
-              }),
+            this.api?.handleAddToToastAction?.(
+              createAddToToastAction(
+                t('plugins.music-together.toast.permission-changed', {
+                  permission: permissionLabel,
+                }),
+              ),
             );
             const item = hostPopup.items.find((it) => it?.element.id === id);
             if (item?.type === 'item') {
@@ -1468,8 +1487,10 @@ export default createPlugin<
         onItemClick: (id) => {
           if (id === 'music-together-disconnect') {
             this.onStop();
-            this.api?.toastService?.show(
-              t('plugins.music-together.toast.disconnected'),
+            this.api?.handleAddToToastAction?.(
+              createAddToToastAction(
+                t('plugins.music-together.toast.disconnected'),
+              ),
             );
             guestPopup.dismiss();
           }
@@ -1487,20 +1508,26 @@ export default createPlugin<
               navigator.clipboard
                 .writeText(this.connection?.id ?? '')
                 .then(() => {
-                  this.api?.toastService?.show(
-                    t('plugins.music-together.toast.id-copied'),
+                  this.api?.handleAddToToastAction?.(
+                    createAddToToastAction(
+                      t('plugins.music-together.toast.id-copied'),
+                    ),
                   );
                   hostPopup.showAtAnchor(setting);
                 })
                 .catch(() => {
-                  this.api?.toastService?.show(
-                    t('plugins.music-together.toast.id-copy-failed'),
+                  this.api?.handleAddToToastAction?.(
+                    createAddToToastAction(
+                      t('plugins.music-together.toast.id-copy-failed'),
+                    ),
                   );
                   hostPopup.showAtAnchor(setting);
                 });
             } else {
-              this.api?.toastService?.show(
-                t('plugins.music-together.toast.host-failed'),
+              this.api?.handleAddToToastAction?.(
+                createAddToToastAction(
+                  t('plugins.music-together.toast.host-failed'),
+                ),
               );
             }
           }
@@ -1512,13 +1539,17 @@ export default createPlugin<
             this.hideSpinner();
 
             if (result) {
-              this.api?.toastService?.show(
-                t('plugins.music-together.toast.joined'),
+              this.api?.handleAddToToastAction?.(
+                createAddToToastAction(
+                  t('plugins.music-together.toast.joined'),
+                ),
               );
               guestPopup.showAtAnchor(setting);
             } else {
-              this.api?.toastService?.show(
-                t('plugins.music-together.toast.join-failed'),
+              this.api?.handleAddToToastAction?.(
+                createAddToToastAction(
+                  t('plugins.music-together.toast.join-failed'),
+                ),
               );
             }
           }
