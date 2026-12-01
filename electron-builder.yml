@@ -13,6 +13,12 @@ files:
   - '!node_modules/**/*.ts'
 asarUnpack:
   - assets
+protocols:
+  # ytmusic://watch?v=... opens the link in the app (macOS Info.plist and the
+  # Linux .desktop file; Windows registers it at runtime)
+  - name: "\u0059\u006f\u0075\u0054\u0075\u0062\u0065\u0020\u004d\u0075\u0073\u0069\u0063 Link"
+    schemes:
+      - ytmusic
 mac:
   identity: null
   target:

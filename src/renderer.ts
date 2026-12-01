@@ -356,9 +356,13 @@ async function onApiLoaded() {
 
   window.ipcRenderer.send('peard:player-api-loaded');
 
-  // Navigate to "Starting page"
+  // Navigate to "Starting page", unless the app was opened with a link
+  // (e.g. ytmusic://playlist?list=...) that should stay on screen
+  const openedFromLink = (await window.ipcRenderer.invoke(
+    'peard:consume-opened-from-link',
+  )) as boolean;
   const startingPage: string = window.mainConfig.get('options.startingPage');
-  if (startingPage && startingPages[startingPage]) {
+  if (!openedFromLink && startingPage && startingPages[startingPage]) {
     document
       .querySelector<MusicPlayerAppElement>('ytmusic-app')
       ?.navigate(startingPages[startingPage]);

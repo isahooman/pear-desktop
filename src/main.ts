@@ -47,6 +47,7 @@ import {
   findMusicUrl,
   handleProtocol,
   setupProtocolHandler,
+  toMusicUrl,
 } from '@/providers/protocol-handler';
 import { setupSongInfo } from '@/providers/song-info';
 import { setUpTray } from '@/tray';
@@ -64,6 +65,71 @@ unhandled({
 // Prevent window being garbage collected
 let mainWindow: Electron.BrowserWindow | null;
 electronUpdater.autoUpdater.autoDownload = false;
+
+// A music link received (via `open-url`) before the main window exists
+let pendingMusicUrl: string | undefined;
+let reopeningWindow = false;
+// Whether the page being loaded came from an opened link. The renderer reads
+// (and clears) it so the "Starting page" option doesn't navigate away from it.
+let openedFromLink = false;
+
+ipcMain.handle('peard:consume-opened-from-link', () => {
+  const value = openedFromLink;
+  openedFromLink = false;
+  return value;
+});
+
+function loadMusicUrl(win: BrowserWindow, musicUrl: string) {
+  openedFromLink = true;
+  win.webContents.loadURL(musicUrl);
+}
+
+function focusMainWindow() {
+  if (!mainWindow) {
+    return;
+  }
+
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+
+  mainWindow.focus();
+}
+
+// macOS delivers protocol links (e.g. ytmusic://watch?v=...) through this
+// event instead of the command line, possibly before the app is ready
+app.on('open-url', (event, link) => {
+  event.preventDefault();
+
+  const musicUrl = toMusicUrl(link);
+  if (!musicUrl) {
+    return;
+  }
+
+  if (mainWindow) {
+    loadMusicUrl(mainWindow, musicUrl);
+    focusMainWindow();
+    return;
+  }
+
+  pendingMusicUrl = musicUrl;
+  // The window was closed but the app kept running (macOS): reopen it.
+  // Before the app is ready, the startup code opens the window instead.
+  if (app.isReady() && !reopeningWindow) {
+    reopeningWindow = true;
+    createMainWindow()
+      .then((win) => {
+        mainWindow = win;
+      })
+      .finally(() => {
+        reopeningWindow = false;
+      });
+  }
+});
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -429,8 +495,11 @@ async function createMainWindow() {
     win.setAlwaysOnTop(true);
   }
 
+  const linkUrl = pendingMusicUrl ?? findMusicUrl(process.argv.slice(1));
+  pendingMusicUrl = undefined;
+  openedFromLink = linkUrl !== undefined;
   const urlToLoad =
-    findMusicUrl(process.argv.slice(1)) ??
+    linkUrl ??
     (config.get('options.resumeOnStart')
       ? config.get('url')
       : config.defaultConfig.url);
@@ -793,20 +862,13 @@ app.whenReady().then(async () => {
       return;
     }
 
+    // Windows and Linux pass ytmusic:// (and plain music) links as arguments
     const musicUrl = findMusicUrl(commandLine.slice(1));
     if (musicUrl) {
-      mainWindow.webContents.loadURL(musicUrl);
+      loadMusicUrl(mainWindow, musicUrl);
     }
 
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore();
-    }
-
-    if (!mainWindow.isVisible()) {
-      mainWindow.show();
-    }
-
-    mainWindow.focus();
+    focusMainWindow();
   });
 
   // Autostart at login
