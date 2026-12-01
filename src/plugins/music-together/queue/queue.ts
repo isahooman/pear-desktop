@@ -112,6 +112,8 @@ export type QueueOptions = {
   owner?: Profile;
   queue?: QueueElement;
   getProfile: (id: string) => Profile | undefined;
+  // id of the video the player is on, which can differ from the queue's pick
+  getPlayingVideoId?: () => string | undefined;
 };
 export type QueueEventListener = (event: ConnectionEventUnion) => void;
 
@@ -148,6 +150,7 @@ export class Queue {
 
   private owner: Profile | null;
   private readonly getProfile: (id: string) => Profile | undefined;
+  private readonly getPlayingVideoId: () => string | undefined;
 
   private ownerObserver?: MutationObserver;
   private unsubscribeStore?: () => void;
@@ -161,6 +164,7 @@ export class Queue {
 
   constructor(options: QueueOptions) {
     this.getProfile = options.getProfile;
+    this.getPlayingVideoId = options.getPlayingVideoId ?? (() => undefined);
     this.queue =
       options.queue ?? document.querySelector<QueueElement>('#queue')!;
     this.owner = options.owner ?? null;
@@ -232,6 +236,20 @@ export class Queue {
       if (best < 0 || Math.abs(i - hint) < Math.abs(best - hint)) best = i;
     });
     return best;
+  }
+
+  /**
+   * Whether two video ids play the same queue entry. A song and its music
+   * video are one entry, and users with a different song/video preference
+   * play different ids for it.
+   */
+  isSameSong(a?: string, b?: string) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return this.rawItems.some((item) => {
+      const ids = getItemVideoIds(item);
+      return ids.includes(a) && ids.includes(b);
+    });
   }
 
   /**
@@ -319,7 +337,10 @@ export class Queue {
     return true;
   }
 
-  removeVideo(index: number) {
+  removeVideo(hint: number, videoId?: string) {
+    const index = this.resolveIndex(hint, videoId);
+    if (index < 0) return;
+
     this.internalDispatch = true;
     this._videoList = this.getSnapshot();
     this._videoList.splice(index, 1);
@@ -335,6 +356,7 @@ export class Queue {
   }
 
   setIndex(index: number) {
+    this.preventStaleAutoplay(index);
     this.internalDispatch = true;
     this.queue?.dispatch({
       type: 'SET_INDEX',
@@ -342,6 +364,41 @@ export class Queue {
     });
     this.internalDispatch = false;
     this.showPlayer();
+  }
+
+  /**
+   * With gapless playback, YouTube Music queues the next song in the player
+   * near the end of the current one. When it then selects that song while
+   * "autoplaying", it assumes the player already moved on by itself and
+   * doesn't load it. Our song changes only count as that if the player really
+   * is on the song already; otherwise the old song keeps playing, moves on to
+   * the queued song by itself once it ends, and YouTube Music then advances
+   * once more, skipping a song.
+   */
+  private preventStaleAutoplay(index: number) {
+    const api = this.queue?.queue;
+    if (!api?.autoPlaying) return;
+
+    const item = this.rawItems[index];
+    const playing = this.getPlayingVideoId();
+    if (item && playing && getItemVideoIds(item).includes(playing)) return;
+
+    api.autoPlaying = false;
+  }
+
+  /**
+   * Whether YouTube Music is adding songs on its own, e.g. continuing a radio.
+   * Every user's app does that independently, so those adds must not be
+   * shared (they would arrive once per user). Songs the user adds come
+   * without a pending fetch.
+   */
+  private isExtendingQueue(itemCount: number) {
+    const api = this.queue?.queue as
+      | (QueueElement['queue'] & { pendingFetchItemsRequest?: unknown })
+      | undefined;
+    // unknown YouTube Music version: only share single songs, as before
+    if (!api || !('pendingFetchItemsRequest' in api)) return itemCount !== 1;
+    return !!api.pendingFetchItemsRequest;
   }
 
   showPlayer() {
@@ -358,7 +415,10 @@ export class Queue {
     this.internalDispatch = false;
   }
 
-  moveItem(fromIndex: number, toIndex: number) {
+  moveItem(fromHint: number, toIndex: number, videoId?: string) {
+    const fromIndex = this.resolveIndex(fromHint, videoId);
+    if (fromIndex < 0) return;
+
     this.internalDispatch = true;
     this._videoList = this.getSnapshot();
     const [data] = this._videoList.splice(fromIndex, 1);
@@ -477,7 +537,10 @@ export class Queue {
               event.payload as {
                 items: unknown[];
               }
-            ).items.length === 1
+            ).items.length > 0 &&
+            !this.isExtendingQueue(
+              (event.payload as { items: unknown[] }).items.length,
+            )
           ) {
             const videoList = mapQueueItem(
               (it) =>
@@ -492,7 +555,7 @@ export class Queue {
               ).items,
             );
             this.broadcast({
-              // add playlist
+              // "play next" / "add to queue", of a song or a whole album
               type: 'ADD_SONGS',
               payload: {
                 index:
@@ -512,37 +575,35 @@ export class Queue {
         }
 
         if (event.type === 'MOVE_ITEM') {
+          const { fromIndex, toIndex } = event.payload as {
+            fromIndex: number;
+            toIndex: number;
+          };
           this.broadcast({
             type: 'MOVE_SONG',
-            payload: {
-              fromIndex: (
-                event.payload as {
-                  fromIndex: number;
-                }
-              ).fromIndex,
-              toIndex: (
-                event.payload as {
-                  toIndex: number;
-                }
-              ).toIndex,
-            },
+            payload: { fromIndex, toIndex, videoId: this.videoIds[fromIndex] },
           });
           return;
         }
         if (event.type === 'REMOVE_ITEM') {
+          const index = event.payload as number;
           this.broadcast({
             type: 'REMOVE_SONG',
-            payload: {
-              index: event.payload as number,
-            },
+            payload: { index, videoId: this.videoIds[index] },
           });
           return;
         }
         if (event.type === 'SET_INDEX') {
+          const index = event.payload as number;
           this.broadcast({
             type: 'SYNC_PROGRESS',
             payload: {
-              index: event.payload as number,
+              index,
+              // the queue can change before this is handled, the song can't
+              videoId: this.videoIds[index],
+              // YouTube Music sets this right before moving on by itself
+              // because the song ended (a skip or a pick clears it)
+              autoplay: !!this.queue.queue.autoPlaying,
             },
           });
           return;
@@ -615,22 +676,46 @@ export class Queue {
       return true;
     }
 
-    const response = await getMusicQueueRenderer(
-      this._videoList.map((it) => it.videoId),
-    );
-    if (!response) return false;
+    // UPDATE_ITEMS keeps the songs up to `currentIndex` and replaces the rest.
+    // Replacing the current song stops it, so if everything up to it already
+    // matches, only the songs after it are replaced.
+    const wanted = this._videoList.map((it) => it.videoId);
+    const keptPrefix = () => {
+      const current = this.selectedIndex;
+      const ids = this.videoIds;
+      if (current < 0 || current >= wanted.length) return -1;
+      for (let i = 0; i <= current; i++) {
+        if (ids[i] !== wanted[i]) return -1;
+      }
+      return current;
+    };
 
-    const items = response.queueDatas.map((it) => it.content);
+    let keep = keptPrefix();
+    const toFetch = wanted.slice(keep + 1);
+    let items: unknown[] = [];
+    if (toFetch.length > 0) {
+      const response = await getMusicQueueRenderer(toFetch);
+      if (!response) return false;
+      items = response.queueDatas.map((it) => it.content);
+    }
+
+    // the queue may have changed while fetching
+    if (keep >= 0 && keptPrefix() !== keep) {
+      const response = await getMusicQueueRenderer(wanted);
+      if (!response) return false;
+      items = response.queueDatas.map((it) => it.content);
+      keep = -1;
+    }
 
     this.internalDispatch = true;
     this.queue?.dispatch({
       type: 'UPDATE_ITEMS',
       payload: {
-        items: items,
+        items,
         nextQueueItemId:
           this.queue.queue.store.store.getState().queue.nextQueueItemId,
         shouldAssignIds: true,
-        currentIndex: -1,
+        currentIndex: keep,
       },
     });
     this.internalDispatch = false;

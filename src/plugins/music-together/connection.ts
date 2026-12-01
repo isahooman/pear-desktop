@@ -13,8 +13,9 @@ export type ConnectionEventMap = {
   CLEAR_QUEUE: null;
   // `replace` swaps out the whole queue (someone played a song)
   ADD_SONGS: { videoList: VideoData[]; index?: number; replace?: boolean };
-  REMOVE_SONG: { index: number };
-  MOVE_SONG: { fromIndex: number; toIndex: number };
+  // positions can differ between users, `videoId` says which song is meant
+  REMOVE_SONG: { index: number; videoId?: string };
+  MOVE_SONG: { fromIndex: number; toIndex: number; videoId?: string };
   SET_INDEX: { index: number; videoId?: string; transitionId?: string };
   // a guest has loaded the song of a transition and is waiting to play
   TRANSITION_READY: { transitionId: string };
@@ -30,6 +31,8 @@ export type ConnectionEventMap = {
         index?: number;
         videoId?: string;
         queueHash?: string;
+        // local only: YouTube Music moved on by itself because the song ended
+        autoplay?: boolean;
       }
     | undefined;
   PERMISSION: Permission | undefined;
@@ -136,6 +139,12 @@ export class Connection {
     });
 
     this.peer.on('connection', async (conn) => {
+      // guests only talk to their host; anyone who finds a guest's id (it's
+      // shared with everyone in the session) must not turn it into a host
+      if (this._mode === 'guest') {
+        conn.close();
+        return;
+      }
       this._mode = 'host';
       this.startWatchdog();
       try {

@@ -64,6 +64,9 @@ const STRAGGLER_GRACE = 3_000;
 const SLIDER_THROTTLE = 300;
 // While paused nothing moves, so progress only goes out every N-th second
 const PAUSED_PROGRESS_EVERY = 3;
+// A guest whose song ended while the host has less than this (seconds) left
+// just finished first, and waits for the host's song change
+const ENDED_EARLY_GRACE = 5;
 
 const PLAYER_ENDED = 0;
 
@@ -255,7 +258,11 @@ export default createPlugin<
     async onHost() {
       this.connection = new Connection(this.iceServers);
       const wait = await this.connection.waitForReady().catch(() => null);
-      if (!wait) return false;
+      if (!wait) {
+        this.connection.disconnect();
+        this.connection = undefined;
+        return false;
+      }
 
       if (!this.me) this.me = getDefaultProfile(this.connection.id);
 
@@ -311,10 +318,18 @@ export default createPlugin<
         const finished = transition;
         transition = undefined;
         clearTimeout(finished?.graceTimer);
+        // after a timeout we may still be on the old song, whose position
+        // would make guests seek the new one to the wrong spot (or its end)
+        const onTarget =
+          !finished ||
+          !!this.queue?.isSameSong(
+            finished.videoId,
+            this.playerApi?.getVideoData()?.video_id,
+          );
         // guests may be waiting even if the change never got a target song
         await this.connection?.broadcast('TRANSITION_GO', {
           transitionId: finished?.id,
-          progress: this.playerApi?.getCurrentTime() ?? 0,
+          progress: onTarget ? (this.playerApi?.getCurrentTime() ?? 0) : 0,
         });
         // a newer song change may have started while sending, it owns the hold
         if (!transition) this.hold.release(true);
@@ -322,7 +337,13 @@ export default createPlugin<
 
       /** Release guests that paused for a change that turned out to be a no-op. */
       const releaseWaitingGuests = async () => {
-        if (this.hold.active) return; // a GO is coming anyway
+        if (transition) return; // its GO is coming anyway
+        // we paused for a change that isn't happening, don't wait for the
+        // hold to time out
+        if (this.hold.active) {
+          await finishTransition();
+          return;
+        }
         await this.connection?.broadcast('TRANSITION_GO', {
           progress: this.playerApi?.getCurrentTime() ?? 0,
         });
@@ -378,7 +399,10 @@ export default createPlugin<
           !transition &&
           !this.hold.active &&
           this.queue.selectedIndex === target &&
-          this.playerApi?.getVideoData()?.video_id === targetId
+          this.queue.isSameSong(
+            targetId,
+            this.playerApi?.getVideoData()?.video_id,
+          )
         ) {
           await releaseWaitingGuests();
           return;
@@ -526,7 +550,7 @@ export default createPlugin<
               return;
             }
 
-            this.queue?.removeVideo(event.payload.index);
+            this.queue?.removeVideo(event.payload.index, event.payload.videoId);
             await this.connection?.broadcast('REMOVE_SONG', event.payload);
             break;
           }
@@ -541,6 +565,7 @@ export default createPlugin<
             this.queue?.moveItem(
               event.payload.fromIndex,
               event.payload.toIndex,
+              event.payload.videoId,
             );
             await this.connection?.broadcast('MOVE_SONG', event.payload);
             break;
@@ -650,19 +675,33 @@ export default createPlugin<
     async onJoin() {
       this.connection = new Connection(this.iceServers);
       const wait = await this.connection.waitForReady().catch(() => null);
-      if (!wait) return false;
+      if (!wait) {
+        this.connection.disconnect();
+        this.connection = undefined;
+        return false;
+      }
 
       this.profiles = {};
       this.knownProfiles = {};
+
+      // a peer left behind would look like a running session (it even
+      // reports itself as host once it's open)
+      const abandon = () => {
+        this.connection?.disconnect();
+        this.connection = undefined;
+        return false;
+      };
 
       const id = await this.showPrompt(
         t('plugins.music-together.name'),
         t('plugins.music-together.dialog.enter-host'),
       );
-      if (typeof id !== 'string') return false;
+      if (typeof id !== 'string' || !id.trim()) return abandon();
 
-      const connection = await this.connection.connect(id).catch(() => false);
-      if (!connection) return false;
+      const connection = await this.connection
+        .connect(id.trim())
+        .catch(() => false);
+      if (!connection) return abandon();
       this.connection.onConnections((connection) => {
         if (!connection?.open) {
           this.api?.toastService?.show(
@@ -732,7 +771,10 @@ export default createPlugin<
 
         if (
           this.queue.selectedIndex !== index ||
-          this.playerApi?.getVideoData()?.video_id !== current.videoId
+          !this.queue.isSameSong(
+            current.videoId,
+            this.playerApi?.getVideoData()?.video_id,
+          )
         ) {
           this.queue.setIndex(index);
         }
@@ -790,8 +832,14 @@ export default createPlugin<
             const index = event.payload?.index;
             if (typeof index === 'number') {
               // the song ended and YouTube Music moved on by itself; the host
-              // does the same, so asking for it too could skip a song
-              if (this.playerApi?.getPlayerState() === PLAYER_ENDED) break;
+              // does the same, so asking for it too could skip a song. With
+              // gapless playback the player is already on the next song by
+              // then, so its state alone can't tell
+              if (
+                event.payload?.autoplay ||
+                this.playerApi?.getPlayerState() === PLAYER_ENDED
+              )
+                break;
 
               if (this.permission === 'host-only') {
                 await this.connection?.broadcast('SYNC_QUEUE', undefined);
@@ -800,9 +848,9 @@ export default createPlugin<
 
               holdForOwnChange();
               await this.connection?.broadcast('SYNC_PROGRESS', {
-                ...event.payload,
+                index,
                 // positions can differ between users, the id can't
-                videoId: this.queue?.videoIds[index],
+                videoId: event.payload?.videoId ?? this.queue?.videoIds[index],
               });
               break;
             }
@@ -891,13 +939,14 @@ export default createPlugin<
             break;
           }
           case 'REMOVE_SONG': {
-            this.queue?.removeVideo(event.payload.index);
+            this.queue?.removeVideo(event.payload.index, event.payload.videoId);
             break;
           }
           case 'MOVE_SONG': {
             this.queue?.moveItem(
               event.payload.fromIndex,
               event.payload.toIndex,
+              event.payload.videoId,
             );
             break;
           }
@@ -960,7 +1009,7 @@ export default createPlugin<
               typeof payload.index === 'number' &&
               this.queue &&
               (payload.videoId
-                ? payload.videoId !== playingId
+                ? !this.queue.isSameSong(payload.videoId, playingId)
                 : this.queue.selectedIndex !== payload.index) &&
               performance.now() - lastIndexSyncAt > INDEX_SYNC_COOLDOWN
             ) {
@@ -979,18 +1028,36 @@ export default createPlugin<
               this.lastHostState = payload.state;
             }
             this.queue?.showPlayer();
-            if (this.playerApi?.getPlayerState() !== payload.state) {
+
+            const sameVideo =
+              !payload.videoId ||
+              !!this.queue?.isSameSong(
+                payload.videoId,
+                this.playerApi?.getVideoData()?.video_id,
+              );
+            // We finished the song a moment before the host, whose song change
+            // follows shortly. Playing now would restart the song from the top.
+            const endedEarly =
+              this.playerApi?.getPlayerState() === PLAYER_ENDED &&
+              !indexChanged &&
+              sameVideo &&
+              typeof payload.progress === 'number' &&
+              (this.playerApi?.getDuration() ?? 0) - payload.progress <
+                ENDED_EARLY_GRACE;
+
+            if (
+              !endedEarly &&
+              this.playerApi?.getPlayerState() !== payload.state
+            ) {
               if (payload.state === 2) this.playerApi?.pauseVideo();
               if (payload.state === 1) this.playerApi?.playVideo();
             }
 
             // Only correct drift once we are on the same song and not buffering
-            const sameVideo =
-              !payload.videoId ||
-              payload.videoId === this.playerApi?.getVideoData()?.video_id;
             if (
               typeof payload.progress === 'number' &&
               !indexChanged &&
+              !endedEarly &&
               sameVideo &&
               this.playerApi?.getPlayerState() !== 3
             ) {
@@ -1106,12 +1173,14 @@ export default createPlugin<
         ]);
       };
 
+      // only the song's progress bar: the volume and speed sliders use the same
+      // element, and their values would be sent to the host as seek positions
       const progress = Array.from(
         document.querySelectorAll<
           HTMLElement & {
             _update: (...args: unknown[]) => void;
           }
-        >('tp-yt-paper-progress'),
+        >('ytmusic-player-bar #progress-bar tp-yt-paper-progress'),
       );
       // Dragging the slider updates it many times a second; report the first
       // position right away, then at most every SLIDER_THROTTLE ms, ending on
@@ -1198,12 +1267,13 @@ export default createPlugin<
 
       this.profiles = {};
       this.knownProfiles = {};
-      this.popups.host.setUsers(Object.values(this.profiles));
-      this.popups.guest.setUsers(Object.values(this.profiles));
+      // popups are missing if the plugin couldn't set up its button
+      this.popups.host?.setUsers([]);
+      this.popups.guest?.setUsers([]);
 
-      this.popups.host.dismiss();
-      this.popups.guest.dismiss();
-      this.popups.setting.dismiss();
+      this.popups.host?.dismiss();
+      this.popups.guest?.dismiss();
+      this.popups.setting?.dismiss();
     },
 
     /* methods */
@@ -1255,13 +1325,22 @@ export default createPlugin<
           return;
         }
 
-        const accountData = renderer.data as RawAccountData;
+        // not every account has a handle (or a photo)
+        const accountData = renderer.data as Partial<RawAccountData>;
+        const name = accountData.accountName?.runs?.[0]?.text;
+        if (!name) {
+          console.warn('Music Together: Cannot read account');
+          this.me = getDefaultProfile(this.connection?.id ?? '');
+          accountButton.click(); // close menu
+          return;
+        }
+        const fallback = getDefaultProfile(this.connection?.id ?? '');
         this.me = {
-          handleId:
-            accountData.channelHandle.runs[0].text ??
-            accountData.accountName.runs[0].text,
-          name: accountData.accountName.runs[0].text,
-          thumbnail: accountData.accountPhoto.thumbnails[0].url,
+          handleId: accountData.channelHandle?.runs?.[0]?.text ?? name,
+          name,
+          thumbnail:
+            accountData.accountPhoto?.thumbnails?.[0]?.url ??
+            fallback.thumbnail,
         };
 
         if (this.me.thumbnail) {
@@ -1362,7 +1441,9 @@ export default createPlugin<
             else if (this.permission === 'playlist') this.permission = 'all';
             else if (this.permission === 'host-only')
               this.permission = 'playlist';
-            this.connection?.broadcast('PERMISSION', this.permission);
+            this.connection
+              ?.broadcast('PERMISSION', this.permission)
+              .catch(logError);
 
             hostPopup.setPermission(this.permission);
             guestPopup.setPermission(this.permission);
@@ -1448,6 +1529,10 @@ export default createPlugin<
         guest: guestPopup,
         setting: settingPopup,
       };
+      // the label stays empty until the permission changes otherwise
+      [hostPopup, guestPopup, settingPopup].forEach((popup) =>
+        popup.setPermission(this.permission),
+      );
       setting.addEventListener('click', () => {
         let popup = settingPopup;
         if (this.connection?.mode === 'host') popup = hostPopup;
@@ -1470,9 +1555,13 @@ export default createPlugin<
           ...this.me!,
         },
         getProfile: (id) => this.profiles[id] ?? this.knownProfiles[id],
+        getPlayingVideoId: () => this.playerApi?.getVideoData()?.video_id,
       });
       this.playerApi = playerApi;
-      this.hold.setPlayer(playerApi);
+      this.hold.setPlayer(
+        playerApi,
+        (a, b) => this.queue?.isSameSong(a, b) ?? a === b,
+      );
 
       this.playerApi.addEventListener(
         'onStateChange',
@@ -1488,6 +1577,8 @@ export default createPlugin<
 
       this.elements.setting?.remove();
       this.onStop();
+      // popups live in <body>, re-enabling the plugin would add them again
+      Object.values(this.popups).forEach((popup) => popup?.element.remove());
       if (typeof this.stateInterval === 'number')
         clearInterval(this.stateInterval);
       if (this.playerApi)

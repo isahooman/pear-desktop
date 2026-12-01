@@ -1,4 +1,8 @@
-import { LikeType, type GetState } from '@/types/datahost-get-state';
+import {
+  LikeType,
+  type GetState,
+  type VolumeState,
+} from '@/types/datahost-get-state';
 
 import { singleton } from './decorators';
 
@@ -9,6 +13,7 @@ import type {
   PlayerOverlays,
   VideoDataChangeValue,
 } from '@/types/player-api-events';
+import type { QueueElement } from '@/types/queue';
 import type { VideoDataChanged } from '@/types/video-data-changed';
 
 const DATAUPDATED_FALLBACK_TIMEOUT_MS = 1500;
@@ -114,19 +119,47 @@ export const setupLikeChangedListener = singleton(() => {
   }
 });
 
+/**
+ * The volume as the user sees it (0-100), which is also what setting the
+ * volume expects. YouTube Music maps its slider onto the player's volume
+ * exponentially, so `getVolume()` reads much lower than the slider; reporting
+ * it let clients that echo the volume back turn it down on every song.
+ * precise-volume sets the player's volume directly, so there it matches.
+ */
+const getVolumeState = async (api: MusicPlayer): Promise<VolumeState> => {
+  const isMuted = api.isMuted();
+  if (await window.mainConfig.plugins.isEnabled('precise-volume')) {
+    return { state: api.getVolume(), isMuted };
+  }
+
+  const sliderVolume = document
+    .querySelector<QueueElement>('#queue')
+    ?.queue?.store?.store?.getState()?.player?.volume;
+  return {
+    state: typeof sliderVolume === 'number' ? sliderVolume : api.getVolume(),
+    isMuted,
+  };
+};
+
 export const setupVolumeChangedListener = singleton((api: MusicPlayer) => {
+  let last: VolumeState | undefined;
+  const sendVolume = async () => {
+    const volume = await getVolumeState(api);
+    // the video's volume also changes per song (loudness normalization),
+    // which isn't a change of the user's volume
+    if (last?.state === volume.state && last.isMuted === volume.isMuted) {
+      return;
+    }
+    last = volume;
+    window.ipcRenderer.send('peard:volume-changed', volume);
+  };
+
   document.querySelector('video')?.addEventListener('volumechange', () => {
-    window.ipcRenderer.send('peard:volume-changed', {
-      state: api.getVolume(),
-      isMuted: api.isMuted(),
-    });
+    sendVolume().catch(console.error);
   });
 
   // Emit the initial value as well; as it's persistent between launches.
-  window.ipcRenderer.send('peard:volume-changed', {
-    state: api.getVolume(),
-    isMuted: api.isMuted(),
-  });
+  sendVolume().catch(console.error);
 });
 
 export const setupShuffleChangedListener = singleton(() => {

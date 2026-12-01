@@ -21,9 +21,15 @@ export class PlaybackHold {
   private target?: string;
   private targetSetAt = 0;
   private onReady?: () => void;
+  private isSameSong: (a: string, b?: string) => boolean = (a, b) => a === b;
 
-  setPlayer(player: MusicPlayer) {
+  /** `isSameSong` also accepts the other version (song or music video). */
+  setPlayer(
+    player: MusicPlayer,
+    isSameSong?: (a: string, b?: string) => boolean,
+  ) {
     this.player = player;
+    if (isSameSong) this.isSameSong = isSameSong;
   }
 
   get active() {
@@ -78,7 +84,7 @@ export class PlaybackHold {
       this.onReady &&
       this.target &&
       performance.now() - this.targetSetAt >= SETTLE_TIME &&
-      this.player.getVideoData()?.video_id === this.target &&
+      this.isSameSong(this.target, this.player.getVideoData()?.video_id) &&
       (state === PLAYING || state === PAUSED || state === CUED)
     ) {
       const onReady = this.onReady;
